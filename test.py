@@ -8,8 +8,8 @@ import time
 
 # ---------------- CONFIGURATION ----------------
 
-X_MAX = 350.0       # 35 cm = 350 mm
-Y_MAX = 350.0       # 35 cm = 350 mm
+X_MAX = 34.0       # 35 cm = 350 mm
+Y_MAX = 34.0       # 35 cm = 350 mm
 FEED_RATE = 500     # mm/min
 BAUD_RATE = 115200
 
@@ -512,12 +512,12 @@ def canvas_click(event):
     x = (
         (event.x - left) /
         (right - left)
-    ) * X_MAX/10
+    ) * X_MAX
 
     y = (
         (bottom - event.y) /
         (bottom - top)
-    ) * Y_MAX/10
+    ) * Y_MAX
 
     move_to(round(x, 2), round(y, 2))
 
