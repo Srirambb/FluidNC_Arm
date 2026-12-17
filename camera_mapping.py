@@ -34,6 +34,15 @@ class WorkAreaCalibration:
             ],
             dtype=np.float32,
         )
+    #     target = np.asarray(
+    # [
+    #     [X_MAX, Y_MAX],  # Point 1
+    #     [0.0, Y_MAX],    # Point 2
+    #     [0.0, 0.0],      # Point 3
+    #     [X_MAX, 0.0],    # Point 4
+    # ],
+    # dtype=np.float32,
+    #         )
         self._transform = cv2.getPerspectiveTransform(source, target)
         if abs(float(np.linalg.det(self._transform))) < 1e-12:
             raise ValueError("These corners cannot produce a stable mapping.")
