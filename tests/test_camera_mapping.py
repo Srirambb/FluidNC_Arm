@@ -1,0 +1,87 @@
+import unittest
+
+import cv2
+import numpy as np
+
+from app_config import X_MAX, Y_MAX
+from camera_mapping import WorkAreaCalibration
+
+
+class WorkAreaCalibrationTests(unittest.TestCase):
+    def setUp(self):
+        self.corners = [
+            (100, 100),
+            (500, 120),
+            (520, 400),
+            (80, 420),
+        ]
+        self.calibration = WorkAreaCalibration((640, 480), self.corners)
+
+    def test_maps_four_corners_to_xy_work_area(self):
+        expected = [
+            (self.corners[0], (0.0, 34.0)),
+            (self.corners[1], (34.0, 34.0)),
+            (self.corners[2], (34.0, 0.0)),
+            (self.corners[3], (0.0, 0.0)),
+        ]
+
+        for image_point, machine_point in expected:
+            with self.subTest(image_point=image_point):
+                mapped = self.calibration.map_to_machine(
+                    *image_point,
+                    (640, 480),
+                )
+                self.assertAlmostEqual(mapped[0], machine_point[0], places=3)
+                self.assertAlmostEqual(mapped[1], machine_point[1], places=3)
+
+    def test_maps_work_area_center(self):
+        machine_corners = np.asarray(
+            [
+                [0.0, Y_MAX],
+                [X_MAX, Y_MAX],
+                [X_MAX, 0.0],
+                [0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        image_center = cv2.perspectiveTransform(
+            np.asarray([[[17.0, 17.0]]], dtype=np.float32),
+            np.linalg.inv(
+                cv2.getPerspectiveTransform(
+                    np.asarray(self.corners, dtype=np.float32),
+                    machine_corners,
+                )
+            ),
+        )[0, 0]
+        x, y = self.calibration.map_to_machine(
+            image_center[0],
+            image_center[1],
+            (640, 480),
+        )
+
+        self.assertAlmostEqual(x, 17.0, delta=0.2)
+        self.assertAlmostEqual(y, 17.0, delta=0.2)
+
+    def test_rejects_taps_outside_calibrated_area(self):
+        with self.assertRaisesRegex(ValueError, "Tap inside"):
+            self.calibration.map_to_machine(20, 20, (640, 480))
+
+    def test_rejects_changed_camera_resolution(self):
+        with self.assertRaisesRegex(ValueError, "resolution changed"):
+            self.calibration.map_to_machine(300, 260, (1280, 720))
+
+    def test_rejects_invalid_corner_order(self):
+        with self.assertRaisesRegex(ValueError, "convex"):
+            WorkAreaCalibration(
+                (640, 480),
+                [
+                    (100, 100),
+                    (500, 400),
+                    (520, 120),
+                    (80, 420),
+                ],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
