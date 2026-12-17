@@ -399,12 +399,12 @@ def get_bounds():
     available_width = max(width - left_margin - right_margin, 1)
     available_height = max(height - top_margin - bottom_margin, 1)
     scale = min(
-        available_width / X_MAX,
-        available_height / Y_MAX
+        available_width / Y_MAX,
+        available_height / X_MAX
     )
 
-    plot_width = scale * X_MAX
-    plot_height = scale * Y_MAX
+    plot_width = scale * Y_MAX
+    plot_height = scale * X_MAX
     left = left_margin + (available_width - plot_width) / 2
     top = top_margin + (available_height - plot_height) / 2
 
@@ -428,10 +428,13 @@ def draw_grid():
         fill="#F1F8F2"
     )
 
-    # Grid every 50 mm
-    for x in range(0, 401, 50):
-        px = left + (x / X_MAX) * (right - left)
+    # Horizontal axis is Y; vertical axis is X.
+    y_ticks = list(range(0, int(Y_MAX) + 1, 50))
+    if int(Y_MAX) not in y_ticks:
+        y_ticks.append(int(Y_MAX))
 
+    for y in y_ticks:
+        px = left + (y / Y_MAX) * (right - left)
         canvas.create_line(
             px, top, px, bottom,
             fill="#C8D9CC"
@@ -439,16 +442,16 @@ def draw_grid():
 
         canvas.create_text(
             px, bottom + 18,
-            text=str(x),
+            text=str(y),
             fill="black"
         )
 
-    y_ticks = list(range(0, int(Y_MAX) + 1, 50))
-    if int(Y_MAX) not in y_ticks:
-        y_ticks.append(int(Y_MAX))
+    x_ticks = list(range(0, int(X_MAX) + 1, 50))
+    if int(X_MAX) not in x_ticks:
+        x_ticks.append(int(X_MAX))
 
-    for y in y_ticks:
-        py = bottom - (y / Y_MAX) * (bottom - top)
+    for x in x_ticks:
+        py = bottom - (x / X_MAX) * (bottom - top)
 
         canvas.create_line(
             left, py, right, py,
@@ -457,21 +460,21 @@ def draw_grid():
 
         canvas.create_text(
             left - 25, py,
-            text=str(y),
+            text=str(x),
             fill="black"
         )
 
     canvas.create_text(
         (left + right) / 2,
         canvas_height - 10,
-        text="X AXIS (mm)",
+        text="Y AXIS (mm)",
         font=("Arial", 11, "bold")
     )
 
     canvas.create_text(
         12,
         (top + bottom) / 2,
-        text="Y AXIS (mm)",
+        text="X AXIS (mm)",
         angle=90,
         font=("Arial", 11, "bold")
     )
@@ -492,11 +495,11 @@ def draw_machine_position():
     left, top, right, bottom = get_bounds()
 
     px = left + (
-        current_x / X_MAX
+        current_y / Y_MAX
     ) * (right - left)
 
     py = bottom - (
-        current_y / Y_MAX
+        current_x / X_MAX
     ) * (bottom - top)
 
     canvas.create_oval(
@@ -517,6 +520,13 @@ def draw_machine_position():
     )
 
 
+def canvas_point_to_machine(canvas_x, canvas_y, bounds):
+    left, top, right, bottom = bounds
+    y = ((canvas_x - left) / (right - left)) * Y_MAX
+    x = ((bottom - canvas_y) / (bottom - top)) * X_MAX
+    return round(x, 2), round(y, 2)
+
+
 def canvas_click(event):
     if initializing:
         status_var.set("Wait for FluidNC setup to complete.")
@@ -529,7 +539,8 @@ def canvas_click(event):
     if busy:
         return
 
-    left, top, right, bottom = get_bounds()
+    bounds = get_bounds()
+    left, top, right, bottom = bounds
 
     if not (
         left <= event.x <= right
@@ -537,17 +548,8 @@ def canvas_click(event):
     ):
         return
 
-    x = (
-        (event.x - left) /
-        (right - left)
-    ) * X_MAX
-
-    y = (
-        (bottom - event.y) /
-        (bottom - top)
-    ) * Y_MAX
-
-    move_to(round(x, 2), round(y, 2))
+    x, y = canvas_point_to_machine(event.x, event.y, bounds)
+    move_to(x, y)
 
 
 def run_app():
