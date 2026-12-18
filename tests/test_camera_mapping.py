@@ -62,6 +62,30 @@ class WorkAreaCalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(x, 17.0, delta=0.2)
         self.assertAlmostEqual(y, 17.0, delta=0.2)
 
+    def test_applies_offsets_and_clamps_to_work_area(self):
+        calibration = WorkAreaCalibration(
+            (640, 480),
+            self.corners,
+            offset_x=1.5,
+            offset_y=-2.0,
+        )
+
+        mapped = calibration.map_to_machine(*self.corners[0], (640, 480))
+        self.assertAlmostEqual(mapped[0], 1.5, places=3)
+        self.assertAlmostEqual(mapped[1], 32.0, places=3)
+
+        mapped = calibration.map_to_machine(*self.corners[1], (640, 480))
+        self.assertAlmostEqual(mapped[0], X_MAX, places=3)
+        self.assertAlmostEqual(mapped[1], Y_MAX - 2.0, places=3)
+
+    def test_rejects_non_finite_offsets(self):
+        with self.assertRaisesRegex(ValueError, "finite"):
+            WorkAreaCalibration(
+                (640, 480),
+                self.corners,
+                offset_x=float("nan"),
+            )
+
     def test_rejects_taps_outside_calibrated_area(self):
         with self.assertRaisesRegex(ValueError, "Tap inside"):
             self.calibration.map_to_machine(20, 20, (640, 480))

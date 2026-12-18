@@ -7,7 +7,7 @@ from app_config import X_MAX, Y_MAX
 class WorkAreaCalibration:
     """Maps camera-image points to XY coordinates using four ordered corners."""
 
-    def __init__(self, frame_size, corners):
+    def __init__(self, frame_size, corners, offset_x=0.0, offset_y=0.0):
         if len(corners) != 4:
             raise ValueError("Select exactly four work-area corners.")
 
@@ -50,6 +50,20 @@ class WorkAreaCalibration:
         self._frame_size = (width, height)
         self._contour = contour
         self.corners = tuple((float(x), float(y)) for x, y in corners)
+        self.set_offsets(offset_x, offset_y)
+
+    @property
+    def frame_size(self):
+        return self._frame_size
+
+    def set_offsets(self, offset_x, offset_y):
+        offset_x = float(offset_x)
+        offset_y = float(offset_y)
+        if not np.isfinite(offset_x) or not np.isfinite(offset_y):
+            raise ValueError("Calibration offsets must be finite numbers.")
+
+        self.offset_x = offset_x
+        self.offset_y = offset_y
 
     def map_to_machine(self, image_x, image_y, frame_size):
         if tuple(frame_size) != self._frame_size:
@@ -66,6 +80,6 @@ class WorkAreaCalibration:
             source_point,
             self._transform,
         )[0, 0]
-        x = min(X_MAX, max(0.0, float(mapped[0])))
-        y = min(Y_MAX, max(0.0, float(mapped[1])))
+        x = min(X_MAX, max(0.0, float(mapped[0]) + self.offset_x))
+        y = min(Y_MAX, max(0.0, float(mapped[1]) + self.offset_y))
         return x, y

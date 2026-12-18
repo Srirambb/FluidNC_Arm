@@ -1,12 +1,20 @@
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import cv2
 from PIL import Image, ImageTk
 
-from app_config import MAX_CAMERA_INDEX
+from app_config import MAX_CAMERA_INDEX, X_MAX, Y_MAX
+from calibration_profile import (
+    LAST_PROFILE_PATH,
+    PROFILE_VERSION,
+    load_last_profile,
+    load_profile,
+    save_last_profile,
+    save_profile,
+)
 from camera_capture import CameraCapture, discover_cameras
 from camera_mapping import WorkAreaCalibration
 
@@ -31,6 +39,8 @@ class CameraWindow:
         self._calibration_points = []
         self._frame_size = None
         self._display_bounds = None
+        self._active_camera_index = None
+        self._profile_restore_attempted = False
         self._photo = None
 
         toolbar = ttk.Frame(self.window, padding=10)
@@ -84,6 +94,55 @@ class CameraWindow:
             state="disabled",
         )
         self.clear_button.pack(side="left", padx=6)
+        self.save_profile_button = ttk.Button(
+            calibration_controls,
+            text="Save profile",
+            command=self.save_calibration_profile,
+            state="disabled",
+        )
+        self.save_profile_button.pack(side="left", padx=4)
+        self.load_profile_button = ttk.Button(
+            calibration_controls,
+            text="Load profile",
+            command=self.load_calibration_profile,
+            state="disabled",
+        )
+        self.load_profile_button.pack(side="left", padx=4)
+
+        offset_controls = ttk.Frame(self.window, padding=(10, 0, 10, 8))
+        offset_controls.pack(fill="x")
+        self.offset_x_var = tk.StringVar(value="0.0")
+        self.offset_y_var = tk.StringVar(value="0.0")
+        ttk.Label(offset_controls, text="X offset (mm):").pack(side="left")
+        ttk.Spinbox(
+            offset_controls,
+            from_=-X_MAX,
+            to=X_MAX,
+            increment=0.01,
+            textvariable=self.offset_x_var,
+            width=7,
+        ).pack(side="left", padx=(4, 10))
+        ttk.Label(offset_controls, text="Y offset (mm):").pack(side="left")
+        ttk.Spinbox(
+            offset_controls,
+            from_=-Y_MAX,
+            to=Y_MAX,
+            increment=0.01,
+            textvariable=self.offset_y_var,
+            width=7,
+        ).pack(side="left", padx=(4, 10))
+        self.apply_offsets_button = ttk.Button(
+            offset_controls,
+            text="Apply offsets",
+            command=self.apply_offsets,
+            state="disabled",
+        )
+        self.apply_offsets_button.pack(side="left", padx=4)
+        ttk.Button(
+            offset_controls,
+            text="Reset",
+            command=self.reset_offsets,
+        ).pack(side="left", padx=4)
 
         self.preview = tk.Canvas(
             self.window,
@@ -157,6 +216,8 @@ class CameraWindow:
         if camera_index != self._calibrated_camera_index:
             self.clear_calibration()
 
+        self._active_camera_index = camera_index
+        self._profile_restore_attempted = False
         try:
             self._camera.start(camera_index)
         except RuntimeError as error:
@@ -168,6 +229,7 @@ class CameraWindow:
         self.camera_combo.config(state="disabled")
         self.refresh_button.config(state="disabled")
         self.calibrate_button.config(state="disabled")
+        self.load_profile_button.config(state="disabled")
         self.status_var.set(f"Opening camera {camera_index}...")
 
     def stop_camera(self):
@@ -183,6 +245,7 @@ class CameraWindow:
         self.camera_combo.config(state="readonly")
         self.refresh_button.config(state="normal")
         self.calibrate_button.config(state="disabled")
+        self.load_profile_button.config(state="disabled")
         self.status_var.set("Camera stopped.")
 
     def begin_calibration(self):
@@ -194,6 +257,8 @@ class CameraWindow:
         self._calibration_points = []
         self._calibrated_camera_index = None
         self.clear_button.config(state="disabled")
+        self.save_profile_button.config(state="disabled")
+        self.apply_offsets_button.config(state="disabled")
         self.status_var.set(
             "Click the work-area corners clockwise: top-left, top-right, "
             "bottom-right, then bottom-left."
@@ -205,8 +270,169 @@ class CameraWindow:
         self._calibration_points = []
         if hasattr(self, "clear_button"):
             self.clear_button.config(state="disabled")
+            self.save_profile_button.config(state="disabled")
+            self.apply_offsets_button.config(state="disabled")
         if hasattr(self, "status_var"):
             self.status_var.set("Calibration cleared.")
+
+    def _read_offsets(self):
+        try:
+            offset_x = float(self.offset_x_var.get())
+            offset_y = float(self.offset_y_var.get())
+        except (tk.TclError, ValueError) as error:
+            raise ValueError("Enter valid numeric X and Y offsets.") from error
+        return offset_x, offset_y
+
+    def apply_offsets(self):
+        if self._calibration is None:
+            self.status_var.set("Calibrate or load a profile before applying offsets.")
+            return
+
+        try:
+            self._calibration.set_offsets(*self._read_offsets())
+        except ValueError as error:
+            self.status_var.set(str(error))
+            return
+
+        self.status_var.set(
+            f"Offsets applied: X {self._calibration.offset_x:+.2f}, "
+            f"Y {self._calibration.offset_y:+.2f} mm."
+        )
+
+    def reset_offsets(self):
+        self.offset_x_var.set("0.0")
+        self.offset_y_var.set("0.0")
+        if self._calibration is not None:
+            self.apply_offsets()
+
+    def _profile_data(self):
+        if self._calibration is None or self._active_camera_index is None:
+            raise ValueError("Calibrate the work area before saving a profile.")
+        return {
+            "version": PROFILE_VERSION,
+            "camera_index": self._active_camera_index,
+            "frame_size": list(self._calibration.frame_size),
+            "corners": [list(point) for point in self._calibration.corners],
+            "offset_x": self._calibration.offset_x,
+            "offset_y": self._calibration.offset_y,
+        }
+
+    def save_calibration_profile(self):
+        if self._calibration is None:
+            self.status_var.set("Calibrate the work area before saving a profile.")
+            return
+
+        path = filedialog.asksaveasfilename(
+            parent=self.window,
+            title="Save calibration profile",
+            initialfile="camera_calibration.json",
+            defaultextension=".json",
+            filetypes=[("Calibration profiles", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+
+        try:
+            self._calibration.set_offsets(*self._read_offsets())
+            profile = self._profile_data()
+        except ValueError as error:
+            self.status_var.set(str(error))
+            return
+
+        try:
+            save_profile(profile, path)
+            save_last_profile(profile)
+        except (OSError, ValueError) as error:
+            self.status_var.set(f"Could not save calibration profile: {error}")
+            messagebox.showerror(
+                "Profile save failed",
+                str(error),
+                parent=self.window,
+            )
+            return
+
+        self.status_var.set(f"Profile saved and set as the default: {path}")
+
+    def _apply_profile(self, profile):
+        if self._active_camera_index is None or self._frame_size is None:
+            raise ValueError("Start the camera and wait for its live view first.")
+        if profile["camera_index"] != self._active_camera_index:
+            raise ValueError(
+                "This profile belongs to a different camera. Select that "
+                "camera and start it before loading the profile."
+            )
+        if profile["frame_size"] != list(self._frame_size):
+            raise ValueError(
+                "This profile was saved at a different camera resolution. "
+                "Calibrate this camera again."
+            )
+
+        calibration = WorkAreaCalibration(
+            self._frame_size,
+            profile["corners"],
+            profile["offset_x"],
+            profile["offset_y"],
+        )
+        self._calibration = calibration
+        self._calibration_points = list(calibration.corners)
+        self._calibrated_camera_index = profile["camera_index"]
+        self.offset_x_var.set(str(calibration.offset_x))
+        self.offset_y_var.set(str(calibration.offset_y))
+        self.clear_button.config(state="normal")
+        self.save_profile_button.config(state="normal")
+        self.apply_offsets_button.config(state="normal")
+        self.render_latest_frame()
+
+    def load_calibration_profile(self):
+        path = filedialog.askopenfilename(
+            parent=self.window,
+            title="Load calibration profile",
+            filetypes=[("Calibration profiles", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+
+        try:
+            profile = load_profile(path)
+            self._apply_profile(profile)
+        except (OSError, ValueError) as error:
+            self.status_var.set(f"Could not load calibration profile: {error}")
+            messagebox.showerror(
+                "Profile load failed",
+                str(error),
+                parent=self.window,
+            )
+            return
+
+        try:
+            save_last_profile(profile)
+        except (OSError, ValueError) as error:
+            self.status_var.set(
+                f"Profile loaded, but could not set it as the default: {error}"
+            )
+            messagebox.showerror(
+                "Default profile update failed",
+                str(error),
+                parent=self.window,
+            )
+            return
+
+        self.status_var.set(f"Calibration profile loaded: {path}")
+
+    def _restore_last_profile(self):
+        self._profile_restore_attempted = True
+        try:
+            profile = load_last_profile()
+            if profile is None:
+                return
+            self._apply_profile(profile)
+        except (OSError, ValueError) as error:
+            self.status_var.set(f"Could not restore saved calibration: {error}")
+            return
+
+        self.status_var.set(
+            "Last saved calibration loaded. Check the work area before moving."
+        )
 
     def on_preview_click(self, event):
         if not self._streaming:
@@ -246,6 +472,7 @@ class CameraWindow:
                 self._calibration = WorkAreaCalibration(
                     self._frame_size,
                     self._calibration_points,
+                    *self._read_offsets(),
                 )
             except ValueError as error:
                 self._calibration_points = []
@@ -261,6 +488,8 @@ class CameraWindow:
                 self.camera_combo.current()
             ]
             self.clear_button.config(state="normal")
+            self.save_profile_button.config(state="normal")
+            self.apply_offsets_button.config(state="normal")
             self.status_var.set(
                 "Calibrated. Click inside the work area to move the arm."
             )
@@ -295,7 +524,15 @@ class CameraWindow:
             return
 
         frame_height, frame_width = frame.shape[:2]
-        self._frame_size = (frame_width, frame_height)
+        new_frame_size = (frame_width, frame_height)
+        if self._frame_size is not None and new_frame_size != self._frame_size:
+            self.clear_calibration()
+            self.status_var.set(
+                "Camera resolution changed; calibrate or load a matching profile."
+            )
+        self._frame_size = new_frame_size
+        if self._streaming and not self._profile_restore_attempted:
+            self._restore_last_profile()
         canvas_width = max(self.preview.winfo_width(), 1)
         canvas_height = max(self.preview.winfo_height(), 1)
         scale = min(canvas_width / frame_width, canvas_height / frame_height)
@@ -382,6 +619,7 @@ class CameraWindow:
             if event_type == "started":
                 self._streaming = True
                 self.calibrate_button.config(state="normal")
+                self.load_profile_button.config(state="normal")
                 self.status_var.set(details)
             elif event_type == "error":
                 self._streaming = False
@@ -391,6 +629,7 @@ class CameraWindow:
                 self.camera_combo.config(state="readonly")
                 self.refresh_button.config(state="normal")
                 self.calibrate_button.config(state="disabled")
+                self.load_profile_button.config(state="disabled")
             elif event_type == "stopped":
                 self._streaming = False
                 self.start_button.config(state="normal")
@@ -398,6 +637,7 @@ class CameraWindow:
                 self.camera_combo.config(state="readonly")
                 self.refresh_button.config(state="normal")
                 self.calibrate_button.config(state="disabled")
+                self.load_profile_button.config(state="disabled")
 
         self.window.after(30, self._poll_camera)
 
