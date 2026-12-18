@@ -4,7 +4,8 @@ import os
 from pathlib import Path
 
 
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
+SUPPORTED_PROFILE_VERSIONS = (1, PROFILE_VERSION)
 PROFILE_DIRECTORY = Path(
     os.environ.get("APPDATA") or Path.home()
 ) / "IphoneAutomation"
@@ -27,7 +28,11 @@ def validate_profile(profile):
     if not isinstance(profile, dict):
         raise ValueError("Calibration profile must be a JSON object.")
     version = profile.get("version")
-    if isinstance(version, bool) or version != PROFILE_VERSION:
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version not in SUPPORTED_PROFILE_VERSIONS
+    ):
         raise ValueError("This calibration profile version is not supported.")
 
     camera_index = profile.get("camera_index")
@@ -61,13 +66,48 @@ def validate_profile(profile):
             ]
         )
 
+    mapping_points = profile.get("mapping_points", [])
+    if not isinstance(mapping_points, list):
+        raise ValueError("Profile mapping points must be a list.")
+    if mapping_points and len(mapping_points) < 4:
+        raise ValueError("A learned profile mapping needs at least four points.")
+
+    validated_mapping_points = []
+    for point in mapping_points:
+        if not isinstance(point, dict):
+            raise ValueError("Each learned mapping point must be an object.")
+        image_point = point.get("image")
+        machine_point = point.get("machine")
+        if (
+            not isinstance(image_point, list)
+            or len(image_point) != 2
+            or not isinstance(machine_point, list)
+            or len(machine_point) != 2
+        ):
+            raise ValueError(
+                "Each learned point must contain image and machine XY values."
+            )
+        validated_mapping_points.append(
+            {
+                "image": [
+                    _finite_number(value, "Image point coordinate")
+                    for value in image_point
+                ],
+                "machine": [
+                    _finite_number(value, "Machine point coordinate")
+                    for value in machine_point
+                ],
+            }
+        )
+
     return {
-        "version": PROFILE_VERSION,
+        "version": version,
         "camera_index": camera_index,
         "frame_size": frame_size,
         "corners": validated_corners,
         "offset_x": _finite_number(profile.get("offset_x", 0.0), "X offset"),
         "offset_y": _finite_number(profile.get("offset_y", 0.0), "Y offset"),
+        "mapping_points": validated_mapping_points,
     }
 
 

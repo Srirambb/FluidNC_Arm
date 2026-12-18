@@ -1,5 +1,6 @@
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -18,15 +19,18 @@ from calibration_profile import (
 from camera_capture import CameraCapture, discover_cameras
 from camera_mapping import (
     WorkAreaCalibration,
-    bounded_alignment_correction,
     detect_red_marker,
+    generate_calibration_grid,
 )
 
 
-ALIGNMENT_MAX_CORRECTIONS = 3
-ALIGNMENT_MAX_STEP_MM = 2.0
-ALIGNMENT_TOLERANCE_MM = 0.5
-ALIGNMENT_STABLE_FRAMES = 8
+GRID_ROWS = 3
+GRID_COLUMNS = 3
+GRID_MARGIN_MM = 3.0
+GRID_STABLE_FRAMES = 8
+GRID_SAMPLE_INTERVAL_MS = 50
+GRID_MOVE_TIMEOUT_SECONDS = 30.0
+GRID_MISSING_MARKER_SECONDS = 3.0
 
 
 class CameraWindow:
@@ -54,12 +58,14 @@ class CameraWindow:
         self._photo = None
         self._latest_frame = None
         self._frame_sequence = 0
-        self._alignment_active = False
-        self._alignment_target_image = None
-        self._alignment_sample_count = 0
-        self._alignment_last_frame_sequence = 0
-        self._alignment_centers = []
-        self._alignment_attempt = 0
+        self._grid_calibration_active = False
+        self._grid_points = ()
+        self._grid_sample_points = []
+        self._grid_point_index = 0
+        self._grid_point_started_at = None
+        self._grid_last_marker_at = None
+        self._grid_last_frame_sequence = 0
+        self._grid_centers = []
         self._target_image_point = None
 
         toolbar = ttk.Frame(self.window, padding=10)
@@ -127,6 +133,20 @@ class CameraWindow:
             state="disabled",
         )
         self.load_profile_button.pack(side="left", padx=4)
+        self.grid_calibrate_button = ttk.Button(
+            calibration_controls,
+            text="Calibrate 3x3 grid",
+            command=self.begin_grid_calibration,
+            state="disabled",
+        )
+        self.grid_calibrate_button.pack(side="left", padx=4)
+        self.cancel_grid_button = ttk.Button(
+            calibration_controls,
+            text="Cancel grid",
+            command=self.cancel_grid_calibration,
+            state="disabled",
+        )
+        self.cancel_grid_button.pack(side="left", padx=4)
 
         offset_controls = ttk.Frame(self.window, padding=(10, 0, 10, 8))
         offset_controls.pack(fill="x")
@@ -162,13 +182,6 @@ class CameraWindow:
             text="Reset",
             command=self.reset_offsets,
         ).pack(side="left", padx=4)
-
-        self.auto_align_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            self.window,
-            text="Auto-align the red mark to each clicked target (max 3 corrections)",
-            variable=self.auto_align_var,
-        ).pack(anchor="w", padx=10, pady=(0, 8))
 
         self.preview = tk.Canvas(
             self.window,
@@ -257,13 +270,12 @@ class CameraWindow:
         self.refresh_button.config(state="disabled")
         self.calibrate_button.config(state="disabled")
         self.load_profile_button.config(state="disabled")
+        self.grid_calibrate_button.config(state="disabled")
         self.status_var.set(f"Opening camera {camera_index}...")
 
     def stop_camera(self):
-        if self._alignment_active:
-            self._finish_auto_alignment(
-                "Auto-alignment cancelled because the camera stopped."
-            )
+        if self._grid_calibration_active:
+            self.cancel_grid_calibration()
 
         try:
             self._camera.stop()
@@ -278,6 +290,7 @@ class CameraWindow:
         self.refresh_button.config(state="normal")
         self.calibrate_button.config(state="disabled")
         self.load_profile_button.config(state="disabled")
+        self.grid_calibrate_button.config(state="disabled")
         self.status_var.set("Camera stopped.")
 
     def begin_calibration(self):
@@ -289,6 +302,7 @@ class CameraWindow:
         self._target_image_point = None
         self._calibration_points = []
         self._calibrated_camera_index = None
+        self.grid_calibrate_button.config(state="disabled")
         self.clear_button.config(state="disabled")
         self.save_profile_button.config(state="disabled")
         self.apply_offsets_button.config(state="disabled")
@@ -298,10 +312,8 @@ class CameraWindow:
         )
 
     def clear_calibration(self):
-        if getattr(self, "_alignment_active", False):
-            self._finish_auto_alignment(
-                "Auto-alignment cancelled because calibration changed."
-            )
+        if getattr(self, "_grid_calibration_active", False):
+            self.cancel_grid_calibration()
         self._calibration = None
         self._target_image_point = None
         self._calibrated_camera_index = None
@@ -312,6 +324,37 @@ class CameraWindow:
             self.apply_offsets_button.config(state="disabled")
         if hasattr(self, "status_var"):
             self.status_var.set("Calibration cleared.")
+        if hasattr(self, "grid_calibrate_button"):
+            self._update_calibration_controls()
+
+    def _update_calibration_controls(self):
+        calibrated = self._calibration is not None
+        active = self._grid_calibration_active
+        self.calibrate_button.config(
+            state="normal" if self._streaming and not active else "disabled"
+        )
+        self.clear_button.config(
+            state="normal" if calibrated and not active else "disabled"
+        )
+        self.save_profile_button.config(
+            state="normal" if calibrated and not active else "disabled"
+        )
+        self.apply_offsets_button.config(
+            state="normal" if calibrated and not active else "disabled"
+        )
+        self.load_profile_button.config(
+            state="normal" if self._streaming and not active else "disabled"
+        )
+        self.grid_calibrate_button.config(
+            state=(
+                "normal"
+                if self._streaming and calibrated and not active
+                else "disabled"
+            )
+        )
+        self.cancel_grid_button.config(
+            state="normal" if active else "disabled"
+        )
 
     def _read_offsets(self):
         try:
@@ -353,6 +396,13 @@ class CameraWindow:
             "corners": [list(point) for point in self._calibration.corners],
             "offset_x": self._calibration.offset_x,
             "offset_y": self._calibration.offset_y,
+            "mapping_points": [
+                {
+                    "image": list(image_point),
+                    "machine": list(machine_point),
+                }
+                for image_point, machine_point in self._calibration.mapping_points
+            ],
         }
 
     def save_calibration_profile(self):
@@ -410,15 +460,17 @@ class CameraWindow:
             profile["corners"],
             profile["offset_x"],
             profile["offset_y"],
+            [
+                (point["image"], point["machine"])
+                for point in profile["mapping_points"]
+            ],
         )
         self._calibration = calibration
         self._calibration_points = list(calibration.corners)
         self._calibrated_camera_index = profile["camera_index"]
         self.offset_x_var.set(str(calibration.offset_x))
         self.offset_y_var.set(str(calibration.offset_y))
-        self.clear_button.config(state="normal")
-        self.save_profile_button.config(state="normal")
-        self.apply_offsets_button.config(state="normal")
+        self._update_calibration_controls()
         self.render_latest_frame()
 
     def load_calibration_profile(self):
@@ -473,8 +525,8 @@ class CameraWindow:
         )
 
     def on_preview_click(self, event):
-        if self._alignment_active:
-            self.status_var.set("Wait for the current auto-alignment to finish.")
+        if self._grid_calibration_active:
+            self.status_var.set("Wait for or cancel the grid calibration.")
             return
 
         if not self._streaming:
@@ -529,11 +581,9 @@ class CameraWindow:
             self._calibrated_camera_index = self._camera_indices[
                 self.camera_combo.current()
             ]
-            self.clear_button.config(state="normal")
-            self.save_profile_button.config(state="normal")
-            self.apply_offsets_button.config(state="normal")
+            self._update_calibration_controls()
             self.status_var.set(
-                "Calibrated. Click inside the work area to move the arm."
+                "Work area set. Run the 3x3 grid calibration to learn tool offsets."
             )
             self.render_latest_frame()
             return
@@ -558,206 +608,205 @@ class CameraWindow:
 
         self._target_image_point = (image_x, image_y)
         self.render_latest_frame()
-        if self.auto_align_var.get():
-            self._begin_auto_alignment(image_x, image_y, x, y)
-        else:
-            if self._on_move(round(x, 2), round(y, 2)) is False:
-                return
-            self.status_var.set(
-                f"Moving to camera target X {x:.2f}, Y {y:.2f} mm."
-            )
-
-    def _begin_auto_alignment(self, image_x, image_y, x, y):
-        self._alignment_active = True
-        self._alignment_target_image = (image_x, image_y)
-        self._alignment_sample_count = 0
-        self._alignment_last_frame_sequence = self._frame_sequence
-        self._alignment_centers = []
-        self._alignment_attempt = 0
+        if self._on_move(round(x, 2), round(y, 2)) is False:
+            return
         self.status_var.set(
-            "Moving to target; waiting to detect the red arm mark."
+            f"Moving to camera target X {x:.2f}, Y {y:.2f} mm."
+        )
+
+    def begin_grid_calibration(self):
+        if not self._streaming or self._frame_size is None:
+            self.status_var.set("Start the camera before grid calibration.")
+            return
+        if self._calibration is None:
+            self.status_var.set("Calibrate the four work-area corners first.")
+            return
+        if not self._can_move():
+            self.status_var.set(
+                "Connect the robot controller and wait until it is idle."
+            )
+            return
+
+        self._grid_points = generate_calibration_grid(
+            GRID_ROWS,
+            GRID_COLUMNS,
+            GRID_MARGIN_MM,
+        )
+        self._grid_sample_points = []
+        self._grid_point_index = 0
+        self._grid_calibration_active = True
+        self._grid_centers = []
+        self._target_image_point = None
+        self._update_calibration_controls()
+        self.render_latest_frame()
+        self._move_to_grid_point()
+
+    def cancel_grid_calibration(self):
+        if not self._grid_calibration_active:
+            return
+        self._end_grid_calibration(
+            "Grid calibration cancelled. The current move may finish, "
+            "but no new grid points will be visited."
+        )
+
+    def _move_to_grid_point(self):
+        if not self._grid_calibration_active:
+            return
+        if self._grid_point_index >= len(self._grid_points):
+            self._complete_grid_calibration()
+            return
+
+        machine_point = self._grid_points[self._grid_point_index]
+        try:
+            self._target_image_point = self._calibration.map_machine_to_image(
+                *machine_point
+            )
+        except ValueError as error:
+            self._end_grid_calibration(
+                "Could not map the grid target into the camera view: "
+                + str(error)
+            )
+            return
+        self._grid_point_started_at = time.monotonic()
+        self._grid_last_frame_sequence = self._frame_sequence
+        self.status_var.set(
+            f"Grid point {self._grid_point_index + 1}/{len(self._grid_points)}: "
+            f"moving to X {machine_point[0]:.2f}, Y {machine_point[1]:.2f} mm."
         )
         if self._on_move(
-            round(x, 2),
-            round(y, 2),
-            self._auto_alignment_move_complete,
+            round(machine_point[0], 2),
+            round(machine_point[1], 2),
+            self._grid_move_complete,
         ) is False:
-            self._finish_auto_alignment("Could not start the alignment movement.")
+            self._end_grid_calibration(
+                "Could not start the grid calibration movement."
+            )
 
-    def _auto_alignment_move_complete(self, succeeded, error=None):
-        if self._closed or not self._alignment_active:
+    def _grid_move_complete(self, succeeded, error=None):
+        if self._closed or not self._grid_calibration_active:
             return
         if not succeeded:
-            message = "Auto-alignment movement failed"
+            message = "Grid calibration movement failed"
             if error:
                 message += ": " + error
-            self._finish_auto_alignment(message + ".")
+            self._end_grid_calibration(message + ".")
             return
 
-        self._alignment_last_frame_sequence = self._frame_sequence
-        self._alignment_centers = []
-        self.window.after(120, self._sample_auto_alignment)
+        self._grid_point_started_at = time.monotonic()
+        self._grid_last_marker_at = self._grid_point_started_at
+        self._grid_last_frame_sequence = self._frame_sequence
+        self._grid_centers = []
+        self.window.after(
+            GRID_SAMPLE_INTERVAL_MS,
+            self._sample_grid_marker,
+        )
 
-    def _sample_auto_alignment(self):
-        if self._closed or not self._alignment_active:
+    def _sample_grid_marker(self):
+        if self._closed or not self._grid_calibration_active:
             return
 
-        self._alignment_sample_count += 1
-        if self._alignment_sample_count > 50:
-            self._finish_auto_alignment(
-                "Auto-alignment timed out before the red mark settled."
+        now = time.monotonic()
+        if now - self._grid_point_started_at >= GRID_MOVE_TIMEOUT_SECONDS:
+            self._end_grid_calibration(
+                "Grid calibration timed out waiting for the red mark to settle."
             )
             return
-
-        if self._frame_sequence == self._alignment_last_frame_sequence:
-            self.window.after(120, self._sample_auto_alignment)
+        if self._frame_sequence == self._grid_last_frame_sequence:
+            self.window.after(GRID_SAMPLE_INTERVAL_MS, self._sample_grid_marker)
             return
-        self._alignment_last_frame_sequence = self._frame_sequence
+        self._grid_last_frame_sequence = self._frame_sequence
 
         try:
             marker = detect_red_marker(self._latest_frame)
         except ValueError as error:
-            self._finish_auto_alignment(
+            self._end_grid_calibration(
                 "Could not read the camera image: " + str(error)
             )
             return
 
         if marker is None:
-            self._alignment_centers = []
-            if self._alignment_sample_count >= 20:
-                self._finish_auto_alignment(
-                    "Red mark not found. Check that it is clearly visible "
-                    "in the camera."
+            self._grid_centers = []
+            if now - self._grid_last_marker_at >= GRID_MISSING_MARKER_SECONDS:
+                self._end_grid_calibration(
+                    "Red mark not found. Check that it is visible, then run "
+                    "grid calibration again."
                 )
                 return
-            self.status_var.set("Looking for the red mark in the camera view...")
-            self.window.after(120, self._sample_auto_alignment)
+            self.status_var.set(
+                f"Grid point {self._grid_point_index + 1}/"
+                f"{len(self._grid_points)}: looking for the red mark."
+            )
+            self.window.after(GRID_SAMPLE_INTERVAL_MS, self._sample_grid_marker)
             return
 
-        self._alignment_centers.append(marker)
-        self._alignment_centers = self._alignment_centers[
-            -ALIGNMENT_STABLE_FRAMES:
-        ]
-        if len(self._alignment_centers) < ALIGNMENT_STABLE_FRAMES:
-            self.status_var.set("Waiting for the red mark to stop moving...")
-            self.window.after(120, self._sample_auto_alignment)
+        self._grid_last_marker_at = now
+        self._grid_centers.append(marker)
+        self._grid_centers = self._grid_centers[-GRID_STABLE_FRAMES:]
+        if len(self._grid_centers) < GRID_STABLE_FRAMES:
+            self.window.after(GRID_SAMPLE_INTERVAL_MS, self._sample_grid_marker)
             return
 
-        first_x, first_y = self._alignment_centers[0]
+        first_x, first_y = self._grid_centers[0]
         if any(
             max(abs(x - first_x), abs(y - first_y)) > 4.0
-            for x, y in self._alignment_centers[1:]
+            for x, y in self._grid_centers[1:]
         ):
-            self._alignment_centers = self._alignment_centers[-2:]
-            self.status_var.set("Waiting for the red mark to stop moving...")
-            self.window.after(120, self._sample_auto_alignment)
+            self._grid_centers = self._grid_centers[-2:]
+            self.window.after(GRID_SAMPLE_INTERVAL_MS, self._sample_grid_marker)
             return
 
-        self._correct_auto_alignment(marker)
+        marker_center = (
+            sum(point[0] for point in self._grid_centers)
+            / len(self._grid_centers),
+            sum(point[1] for point in self._grid_centers)
+            / len(self._grid_centers),
+        )
+        machine_point = self._grid_points[self._grid_point_index]
+        self._grid_sample_points.append((marker_center, machine_point))
+        self._grid_point_index += 1
+        self._grid_centers = []
+        self.render_latest_frame()
+        self._move_to_grid_point()
 
-    def _correct_auto_alignment(self, marker):
+    def _complete_grid_calibration(self):
         try:
-            marker_machine = self._calibration.map_to_machine(
-                marker[0],
-                marker[1],
-                self._frame_size,
-            )
-            target_machine = self._calibration.map_to_machine(
-                self._alignment_target_image[0],
-                self._alignment_target_image[1],
-                self._frame_size,
-            )
-        except (AttributeError, ValueError) as error:
-            self._finish_auto_alignment(
-                "Could not map the red mark to the work area: " + str(error)
+            self._calibration.set_mapping_points(self._grid_sample_points)
+        except ValueError as error:
+            self._end_grid_calibration(
+                "Grid calibration failed: " + str(error)
             )
             return
 
-        error_x = target_machine[0] - marker_machine[0]
-        error_y = target_machine[1] - marker_machine[1]
-        if (
-            abs(error_x) <= ALIGNMENT_TOLERANCE_MM
-            and abs(error_y) <= ALIGNMENT_TOLERANCE_MM
-        ):
-            self._finish_auto_alignment(
-                f"Red mark aligned within {ALIGNMENT_TOLERANCE_MM:.1f} mm. "
-                f"Current offsets: X {self._calibration.offset_x:+.2f}, "
-                f"Y {self._calibration.offset_y:+.2f} mm. Save the profile "
-                "to keep these offsets after restarting."
+        self._calibration.set_offsets(0.0, 0.0)
+        self.offset_x_var.set("0.0")
+        self.offset_y_var.set("0.0")
+        try:
+            save_last_profile(self._profile_data())
+        except (OSError, ValueError) as error:
+            self._end_grid_calibration(
+                "Grid mapping learned, but could not save the default profile: "
+                + str(error)
+            )
+            messagebox.showerror(
+                "Grid profile save failed",
+                str(error),
+                parent=self.window,
             )
             return
 
-        if self._alignment_attempt >= ALIGNMENT_MAX_CORRECTIONS:
-            self._finish_auto_alignment(
-                "Auto-alignment stopped after 3 corrections; the target may "
-                "need a manual offset adjustment."
-            )
-            return
-
-        correction_x, correction_y = bounded_alignment_correction(
-            target_machine,
-            marker_machine,
-            ALIGNMENT_MAX_STEP_MM,
+        mapping_error = self._calibration.mapping_error
+        self._end_grid_calibration(
+            f"3x3 grid learned and saved. Fit error: {mapping_error:.2f} mm. "
+            "Normal camera clicks now use the saved mapping."
         )
-        if abs(error_x) <= ALIGNMENT_TOLERANCE_MM:
-            correction_x = 0.0
-        if abs(error_y) <= ALIGNMENT_TOLERANCE_MM:
-            correction_y = 0.0
-        if not 0.0 <= target_machine[0] + correction_x <= X_MAX:
-            correction_x = 0.0
-        if not 0.0 <= target_machine[1] + correction_y <= Y_MAX:
-            correction_y = 0.0
-        if correction_x == 0.0 and correction_y == 0.0:
-            self._finish_auto_alignment(
-                "Correction is blocked by the configured work-area limits."
-            )
-            return
 
-        old_offsets = (self._calibration.offset_x, self._calibration.offset_y)
-        old_target = target_machine
-        self._calibration.set_offsets(
-            old_offsets[0] + correction_x,
-            old_offsets[1] + correction_y,
-        )
-        corrected_target = self._calibration.map_to_machine(
-            self._alignment_target_image[0],
-            self._alignment_target_image[1],
-            self._frame_size,
-        )
-        if (
-            abs(corrected_target[0] - old_target[0]) < 0.01
-            and abs(corrected_target[1] - old_target[1]) < 0.01
-        ):
-            self._calibration.set_offsets(*old_offsets)
-            self._finish_auto_alignment(
-                "Correction is blocked by the configured work-area limits."
-            )
-            return
-
-        self.offset_x_var.set(f"{self._calibration.offset_x:.2f}")
-        self.offset_y_var.set(f"{self._calibration.offset_y:.2f}")
-        self._alignment_attempt += 1
-        self._alignment_centers = []
-        self.status_var.set(
-            f"Applying correction {self._alignment_attempt} of "
-            f"{ALIGNMENT_MAX_CORRECTIONS}..."
-        )
-        if self._on_move(
-            round(corrected_target[0], 2),
-            round(corrected_target[1], 2),
-            self._auto_alignment_move_complete,
-        ) is False:
-            self._calibration.set_offsets(*old_offsets)
-            self.offset_x_var.set(f"{old_offsets[0]:.2f}")
-            self.offset_y_var.set(f"{old_offsets[1]:.2f}")
-            self._finish_auto_alignment(
-                "Could not start the automatic correction movement."
-            )
-
-    def _finish_auto_alignment(self, message):
-        self._alignment_active = False
-        self._alignment_target_image = None
-        self._alignment_centers = []
+    def _end_grid_calibration(self, message):
+        self._grid_calibration_active = False
+        self._grid_point_started_at = None
+        self._grid_last_marker_at = None
+        self._grid_centers = []
+        self._update_calibration_controls()
+        self.render_latest_frame()
         self.status_var.set(message)
 
     def render_latest_frame(self, _=None):
@@ -842,18 +891,23 @@ class CameraWindow:
                 tags="camera-frame",
             )
 
-        marker = detect_red_marker(frame)
-        marker_status = "RED MARK: TRACKED" if marker else "RED MARK: NOT FOUND"
-        marker_color = "#86EFAC" if marker else "#FCA5A5"
-        self.preview.create_text(
-            offset_x + 10,
-            offset_y + 10,
-            text=marker_status,
-            fill=marker_color,
-            anchor="nw",
-            font=("Arial", 10, "bold"),
-            tags="camera-frame",
-        )
+        if self._grid_calibration_active:
+            marker = detect_red_marker(frame)
+            marker_status = (
+                "RED MARK: TRACKED" if marker is not None else "RED MARK: NOT FOUND"
+            )
+            marker_color = "#86EFAC" if marker is not None else "#FCA5A5"
+            self.preview.create_text(
+                offset_x + 10,
+                offset_y + 10,
+                text=marker_status,
+                fill=marker_color,
+                anchor="nw",
+                font=("Arial", 10, "bold"),
+                tags="camera-frame",
+            )
+        else:
+            marker = None
 
         if marker is not None:
             marker_x = offset_x + marker[0] / (frame_width - 1) * display_width
@@ -934,7 +988,11 @@ class CameraWindow:
             self.preview.create_text(
                 target_x + 15,
                 target_y + 15,
-                text="CLICK TARGET",
+                text=(
+                    "GRID TARGET"
+                    if self._grid_calibration_active
+                    else "CLICK TARGET"
+                ),
                 fill="#22D3EE",
                 anchor="nw",
                 font=("Arial", 9, "bold"),
@@ -961,10 +1019,11 @@ class CameraWindow:
             event_type, details = event
             if event_type == "started":
                 self._streaming = True
-                self.calibrate_button.config(state="normal")
-                self.load_profile_button.config(state="normal")
+                self._update_calibration_controls()
                 self.status_var.set(details)
             elif event_type == "error":
+                if self._grid_calibration_active:
+                    self.cancel_grid_calibration()
                 self._streaming = False
                 self.status_var.set(details)
                 self.start_button.config(state="normal")
@@ -973,7 +1032,10 @@ class CameraWindow:
                 self.refresh_button.config(state="normal")
                 self.calibrate_button.config(state="disabled")
                 self.load_profile_button.config(state="disabled")
+                self.grid_calibrate_button.config(state="disabled")
             elif event_type == "stopped":
+                if self._grid_calibration_active:
+                    self.cancel_grid_calibration()
                 self._streaming = False
                 self.start_button.config(state="normal")
                 self.stop_button.config(state="disabled")
@@ -981,6 +1043,7 @@ class CameraWindow:
                 self.refresh_button.config(state="normal")
                 self.calibrate_button.config(state="disabled")
                 self.load_profile_button.config(state="disabled")
+                self.grid_calibrate_button.config(state="disabled")
 
         self.window.after(30, self._poll_camera)
 

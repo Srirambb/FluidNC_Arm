@@ -6,8 +6,8 @@ import numpy as np
 from app_config import X_MAX, Y_MAX
 from camera_mapping import (
     WorkAreaCalibration,
-    bounded_alignment_correction,
     detect_red_marker,
+    generate_calibration_grid,
 )
 
 
@@ -65,6 +65,16 @@ class WorkAreaCalibrationTests(unittest.TestCase):
 
         self.assertAlmostEqual(x, 17.0, delta=0.2)
         self.assertAlmostEqual(y, 17.0, delta=0.2)
+
+    def test_maps_machine_grid_point_back_to_camera_image(self):
+        image_point = self.calibration.map_machine_to_image(17.0, 17.0)
+        machine_point = self.calibration.map_to_machine(
+            *image_point,
+            (640, 480),
+        )
+
+        self.assertAlmostEqual(machine_point[0], 17.0, delta=0.1)
+        self.assertAlmostEqual(machine_point[1], 17.0, delta=0.1)
 
     def test_applies_offsets_and_clamps_to_work_area(self):
         calibration = WorkAreaCalibration(
@@ -125,11 +135,65 @@ class WorkAreaCalibrationTests(unittest.TestCase):
 
         self.assertIsNone(detect_red_marker(frame))
 
-    def test_limits_each_alignment_step(self):
-        self.assertEqual(
-            bounded_alignment_correction((12.0, 5.0), (7.0, 12.0)),
-            (2.0, -2.0),
+    def test_generates_nine_grid_points_inside_the_requested_margin(self):
+        points = generate_calibration_grid(3, 3, 3.0)
+
+        self.assertEqual(len(points), 9)
+        self.assertEqual(points[0], (3.0, 3.0))
+        self.assertEqual(points[2], (3.0, 31.0))
+        self.assertEqual(points[-1], (31.0, 31.0))
+        self.assertTrue(
+            all(
+                3.0 <= x <= X_MAX - 3.0 and 3.0 <= y <= Y_MAX - 3.0
+                for x, y in points
+            )
         )
+
+    def test_uses_learned_grid_mapping_for_camera_points(self):
+        source_corners = np.asarray(self.corners, dtype=np.float32)
+        machine_corners = np.asarray(
+            [
+                [0.0, Y_MAX],
+                [X_MAX, Y_MAX],
+                [X_MAX, 0.0],
+                [0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        grid = generate_calibration_grid(3, 3, 4.0)
+        inverse_transform = cv2.getPerspectiveTransform(
+            machine_corners,
+            source_corners,
+        )
+        image_points = cv2.perspectiveTransform(
+            np.asarray([grid], dtype=np.float32),
+            inverse_transform,
+        )[0]
+        mapping_points = [
+            (
+                tuple(image_point),
+                (machine_point[0] + 1.0, machine_point[1] - 0.5),
+            )
+            for image_point, machine_point in zip(image_points, grid)
+        ]
+        calibration = WorkAreaCalibration(
+            (640, 480),
+            self.corners,
+            mapping_points=mapping_points,
+        )
+        image_center = cv2.perspectiveTransform(
+            np.asarray([[[17.0, 17.0]]], dtype=np.float32),
+            inverse_transform,
+        )[0, 0]
+
+        mapped = calibration.map_to_machine(
+            image_center[0],
+            image_center[1],
+            (640, 480),
+        )
+
+        self.assertAlmostEqual(mapped[0], 18.0, delta=0.1)
+        self.assertAlmostEqual(mapped[1], 16.5, delta=0.1)
 
 
 if __name__ == "__main__":
