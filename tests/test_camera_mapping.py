@@ -4,7 +4,11 @@ import cv2
 import numpy as np
 
 from app_config import X_MAX, Y_MAX
-from camera_mapping import WorkAreaCalibration
+from camera_mapping import (
+    WorkAreaCalibration,
+    bounded_alignment_correction,
+    detect_red_marker,
+)
 
 
 class WorkAreaCalibrationTests(unittest.TestCase):
@@ -105,6 +109,27 @@ class WorkAreaCalibrationTests(unittest.TestCase):
                     (80, 420),
                 ],
             )
+
+    def test_detects_the_center_of_a_red_marker(self):
+        frame = np.zeros((100, 120, 3), dtype=np.uint8)
+        cv2.circle(frame, (63, 42), 8, (0, 0, 255), -1)
+
+        marker = detect_red_marker(frame)
+
+        self.assertIsNotNone(marker)
+        self.assertAlmostEqual(marker[0], 63.0, delta=0.5)
+        self.assertAlmostEqual(marker[1], 42.0, delta=0.5)
+
+    def test_returns_no_marker_when_red_is_absent(self):
+        frame = np.zeros((100, 120, 3), dtype=np.uint8)
+
+        self.assertIsNone(detect_red_marker(frame))
+
+    def test_limits_each_alignment_step(self):
+        self.assertEqual(
+            bounded_alignment_correction((12.0, 5.0), (7.0, 12.0)),
+            (2.0, -2.0),
+        )
 
 
 if __name__ == "__main__":

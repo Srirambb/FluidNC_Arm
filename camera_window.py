@@ -16,7 +16,17 @@ from calibration_profile import (
     save_profile,
 )
 from camera_capture import CameraCapture, discover_cameras
-from camera_mapping import WorkAreaCalibration
+from camera_mapping import (
+    WorkAreaCalibration,
+    bounded_alignment_correction,
+    detect_red_marker,
+)
+
+
+ALIGNMENT_MAX_CORRECTIONS = 3
+ALIGNMENT_MAX_STEP_MM = 2.0
+ALIGNMENT_TOLERANCE_MM = 0.5
+ALIGNMENT_STABLE_FRAMES = 8
 
 
 class CameraWindow:
@@ -42,6 +52,15 @@ class CameraWindow:
         self._active_camera_index = None
         self._profile_restore_attempted = False
         self._photo = None
+        self._latest_frame = None
+        self._frame_sequence = 0
+        self._alignment_active = False
+        self._alignment_target_image = None
+        self._alignment_sample_count = 0
+        self._alignment_last_frame_sequence = 0
+        self._alignment_centers = []
+        self._alignment_attempt = 0
+        self._target_image_point = None
 
         toolbar = ttk.Frame(self.window, padding=10)
         toolbar.pack(fill="x")
@@ -144,6 +163,13 @@ class CameraWindow:
             command=self.reset_offsets,
         ).pack(side="left", padx=4)
 
+        self.auto_align_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            self.window,
+            text="Auto-align the red mark to each clicked target (max 3 corrections)",
+            variable=self.auto_align_var,
+        ).pack(anchor="w", padx=10, pady=(0, 8))
+
         self.preview = tk.Canvas(
             self.window,
             background="#171717",
@@ -213,6 +239,7 @@ class CameraWindow:
             return
 
         camera_index = self._camera_indices[selection]
+        self._target_image_point = None
         if camera_index != self._calibrated_camera_index:
             self.clear_calibration()
 
@@ -233,6 +260,11 @@ class CameraWindow:
         self.status_var.set(f"Opening camera {camera_index}...")
 
     def stop_camera(self):
+        if self._alignment_active:
+            self._finish_auto_alignment(
+                "Auto-alignment cancelled because the camera stopped."
+            )
+
         try:
             self._camera.stop()
         except TimeoutError as error:
@@ -254,6 +286,7 @@ class CameraWindow:
             return
 
         self._calibration = None
+        self._target_image_point = None
         self._calibration_points = []
         self._calibrated_camera_index = None
         self.clear_button.config(state="disabled")
@@ -265,7 +298,12 @@ class CameraWindow:
         )
 
     def clear_calibration(self):
+        if getattr(self, "_alignment_active", False):
+            self._finish_auto_alignment(
+                "Auto-alignment cancelled because calibration changed."
+            )
         self._calibration = None
+        self._target_image_point = None
         self._calibrated_camera_index = None
         self._calibration_points = []
         if hasattr(self, "clear_button"):
@@ -435,6 +473,10 @@ class CameraWindow:
         )
 
     def on_preview_click(self, event):
+        if self._alignment_active:
+            self.status_var.set("Wait for the current auto-alignment to finish.")
+            return
+
         if not self._streaming:
             self.status_var.set("Start the camera before selecting a target.")
             return
@@ -514,15 +556,217 @@ class CameraWindow:
             self.status_var.set(str(error))
             return
 
-        if self._on_move(round(x, 2), round(y, 2)) is False:
+        self._target_image_point = (image_x, image_y)
+        self.render_latest_frame()
+        if self.auto_align_var.get():
+            self._begin_auto_alignment(image_x, image_y, x, y)
+        else:
+            if self._on_move(round(x, 2), round(y, 2)) is False:
+                return
+            self.status_var.set(
+                f"Moving to camera target X {x:.2f}, Y {y:.2f} mm."
+            )
+
+    def _begin_auto_alignment(self, image_x, image_y, x, y):
+        self._alignment_active = True
+        self._alignment_target_image = (image_x, image_y)
+        self._alignment_sample_count = 0
+        self._alignment_last_frame_sequence = self._frame_sequence
+        self._alignment_centers = []
+        self._alignment_attempt = 0
+        self.status_var.set(
+            "Moving to target; waiting to detect the red arm mark."
+        )
+        if self._on_move(
+            round(x, 2),
+            round(y, 2),
+            self._auto_alignment_move_complete,
+        ) is False:
+            self._finish_auto_alignment("Could not start the alignment movement.")
+
+    def _auto_alignment_move_complete(self, succeeded, error=None):
+        if self._closed or not self._alignment_active:
             return
-        self.status_var.set(f"Moving to camera target X {x:.2f}, Y {y:.2f} mm.")
+        if not succeeded:
+            message = "Auto-alignment movement failed"
+            if error:
+                message += ": " + error
+            self._finish_auto_alignment(message + ".")
+            return
+
+        self._alignment_last_frame_sequence = self._frame_sequence
+        self._alignment_centers = []
+        self.window.after(120, self._sample_auto_alignment)
+
+    def _sample_auto_alignment(self):
+        if self._closed or not self._alignment_active:
+            return
+
+        self._alignment_sample_count += 1
+        if self._alignment_sample_count > 50:
+            self._finish_auto_alignment(
+                "Auto-alignment timed out before the red mark settled."
+            )
+            return
+
+        if self._frame_sequence == self._alignment_last_frame_sequence:
+            self.window.after(120, self._sample_auto_alignment)
+            return
+        self._alignment_last_frame_sequence = self._frame_sequence
+
+        try:
+            marker = detect_red_marker(self._latest_frame)
+        except ValueError as error:
+            self._finish_auto_alignment(
+                "Could not read the camera image: " + str(error)
+            )
+            return
+
+        if marker is None:
+            self._alignment_centers = []
+            if self._alignment_sample_count >= 20:
+                self._finish_auto_alignment(
+                    "Red mark not found. Check that it is clearly visible "
+                    "in the camera."
+                )
+                return
+            self.status_var.set("Looking for the red mark in the camera view...")
+            self.window.after(120, self._sample_auto_alignment)
+            return
+
+        self._alignment_centers.append(marker)
+        self._alignment_centers = self._alignment_centers[
+            -ALIGNMENT_STABLE_FRAMES:
+        ]
+        if len(self._alignment_centers) < ALIGNMENT_STABLE_FRAMES:
+            self.status_var.set("Waiting for the red mark to stop moving...")
+            self.window.after(120, self._sample_auto_alignment)
+            return
+
+        first_x, first_y = self._alignment_centers[0]
+        if any(
+            max(abs(x - first_x), abs(y - first_y)) > 4.0
+            for x, y in self._alignment_centers[1:]
+        ):
+            self._alignment_centers = self._alignment_centers[-2:]
+            self.status_var.set("Waiting for the red mark to stop moving...")
+            self.window.after(120, self._sample_auto_alignment)
+            return
+
+        self._correct_auto_alignment(marker)
+
+    def _correct_auto_alignment(self, marker):
+        try:
+            marker_machine = self._calibration.map_to_machine(
+                marker[0],
+                marker[1],
+                self._frame_size,
+            )
+            target_machine = self._calibration.map_to_machine(
+                self._alignment_target_image[0],
+                self._alignment_target_image[1],
+                self._frame_size,
+            )
+        except (AttributeError, ValueError) as error:
+            self._finish_auto_alignment(
+                "Could not map the red mark to the work area: " + str(error)
+            )
+            return
+
+        error_x = target_machine[0] - marker_machine[0]
+        error_y = target_machine[1] - marker_machine[1]
+        if (
+            abs(error_x) <= ALIGNMENT_TOLERANCE_MM
+            and abs(error_y) <= ALIGNMENT_TOLERANCE_MM
+        ):
+            self._finish_auto_alignment(
+                f"Red mark aligned within {ALIGNMENT_TOLERANCE_MM:.1f} mm. "
+                f"Current offsets: X {self._calibration.offset_x:+.2f}, "
+                f"Y {self._calibration.offset_y:+.2f} mm. Save the profile "
+                "to keep these offsets after restarting."
+            )
+            return
+
+        if self._alignment_attempt >= ALIGNMENT_MAX_CORRECTIONS:
+            self._finish_auto_alignment(
+                "Auto-alignment stopped after 3 corrections; the target may "
+                "need a manual offset adjustment."
+            )
+            return
+
+        correction_x, correction_y = bounded_alignment_correction(
+            target_machine,
+            marker_machine,
+            ALIGNMENT_MAX_STEP_MM,
+        )
+        if abs(error_x) <= ALIGNMENT_TOLERANCE_MM:
+            correction_x = 0.0
+        if abs(error_y) <= ALIGNMENT_TOLERANCE_MM:
+            correction_y = 0.0
+        if not 0.0 <= target_machine[0] + correction_x <= X_MAX:
+            correction_x = 0.0
+        if not 0.0 <= target_machine[1] + correction_y <= Y_MAX:
+            correction_y = 0.0
+        if correction_x == 0.0 and correction_y == 0.0:
+            self._finish_auto_alignment(
+                "Correction is blocked by the configured work-area limits."
+            )
+            return
+
+        old_offsets = (self._calibration.offset_x, self._calibration.offset_y)
+        old_target = target_machine
+        self._calibration.set_offsets(
+            old_offsets[0] + correction_x,
+            old_offsets[1] + correction_y,
+        )
+        corrected_target = self._calibration.map_to_machine(
+            self._alignment_target_image[0],
+            self._alignment_target_image[1],
+            self._frame_size,
+        )
+        if (
+            abs(corrected_target[0] - old_target[0]) < 0.01
+            and abs(corrected_target[1] - old_target[1]) < 0.01
+        ):
+            self._calibration.set_offsets(*old_offsets)
+            self._finish_auto_alignment(
+                "Correction is blocked by the configured work-area limits."
+            )
+            return
+
+        self.offset_x_var.set(f"{self._calibration.offset_x:.2f}")
+        self.offset_y_var.set(f"{self._calibration.offset_y:.2f}")
+        self._alignment_attempt += 1
+        self._alignment_centers = []
+        self.status_var.set(
+            f"Applying correction {self._alignment_attempt} of "
+            f"{ALIGNMENT_MAX_CORRECTIONS}..."
+        )
+        if self._on_move(
+            round(corrected_target[0], 2),
+            round(corrected_target[1], 2),
+            self._auto_alignment_move_complete,
+        ) is False:
+            self._calibration.set_offsets(*old_offsets)
+            self.offset_x_var.set(f"{old_offsets[0]:.2f}")
+            self.offset_y_var.set(f"{old_offsets[1]:.2f}")
+            self._finish_auto_alignment(
+                "Could not start the automatic correction movement."
+            )
+
+    def _finish_auto_alignment(self, message):
+        self._alignment_active = False
+        self._alignment_target_image = None
+        self._alignment_centers = []
+        self.status_var.set(message)
 
     def render_latest_frame(self, _=None):
         frame = self._camera.latest_frame()
         if frame is None or self._closed:
             return
 
+        self._latest_frame = frame
+        self._frame_sequence += 1
         frame_height, frame_width = frame.shape[:2]
         new_frame_size = (frame_width, frame_height)
         if self._frame_size is not None and new_frame_size != self._frame_size:
@@ -595,6 +839,105 @@ class CameraWindow:
                 outline="#22C55E",
                 fill="",
                 width=2,
+                tags="camera-frame",
+            )
+
+        marker = detect_red_marker(frame)
+        marker_status = "RED MARK: TRACKED" if marker else "RED MARK: NOT FOUND"
+        marker_color = "#86EFAC" if marker else "#FCA5A5"
+        self.preview.create_text(
+            offset_x + 10,
+            offset_y + 10,
+            text=marker_status,
+            fill=marker_color,
+            anchor="nw",
+            font=("Arial", 10, "bold"),
+            tags="camera-frame",
+        )
+
+        if marker is not None:
+            marker_x = offset_x + marker[0] / (frame_width - 1) * display_width
+            marker_y = offset_y + marker[1] / (frame_height - 1) * display_height
+            self.preview.create_oval(
+                marker_x - 15,
+                marker_y - 15,
+                marker_x + 15,
+                marker_y + 15,
+                outline="#FDE047",
+                width=3,
+                tags="camera-frame",
+            )
+            self.preview.create_line(
+                marker_x - 21,
+                marker_y,
+                marker_x + 21,
+                marker_y,
+                fill="#FDE047",
+                width=2,
+                tags="camera-frame",
+            )
+            self.preview.create_line(
+                marker_x,
+                marker_y - 21,
+                marker_x,
+                marker_y + 21,
+                fill="#FDE047",
+                width=2,
+                tags="camera-frame",
+            )
+            self.preview.create_text(
+                marker_x + 18,
+                marker_y - 18,
+                text="RED MARK",
+                fill="#FDE047",
+                anchor="sw",
+                font=("Arial", 9, "bold"),
+                tags="camera-frame",
+            )
+
+        if self._target_image_point is not None:
+            target_x = (
+                offset_x
+                + self._target_image_point[0] / (frame_width - 1) * display_width
+            )
+            target_y = (
+                offset_y
+                + self._target_image_point[1] / (frame_height - 1) * display_height
+            )
+            self.preview.create_oval(
+                target_x - 9,
+                target_y - 9,
+                target_x + 9,
+                target_y + 9,
+                outline="#22D3EE",
+                width=2,
+                tags="camera-frame",
+            )
+            self.preview.create_line(
+                target_x - 13,
+                target_y,
+                target_x + 13,
+                target_y,
+                fill="#22D3EE",
+                width=2,
+                tags="camera-frame",
+            )
+            self.preview.create_line(
+                target_x,
+                target_y - 13,
+                target_x,
+                target_y + 13,
+                fill="#22D3EE",
+                width=2,
+                tags="camera-frame",
+            )
+            self.preview.create_text(
+                target_x + 15,
+                target_y + 15,
+                text="CLICK TARGET",
+                fill="#22D3EE",
+                anchor="nw",
+                font=("Arial", 9, "bold"),
                 tags="camera-frame",
             )
 

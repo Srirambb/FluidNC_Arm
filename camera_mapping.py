@@ -83,3 +83,55 @@ class WorkAreaCalibration:
         x = min(X_MAX, max(0.0, float(mapped[0]) + self.offset_x))
         y = min(Y_MAX, max(0.0, float(mapped[1]) + self.offset_y))
         return x, y
+
+
+def detect_red_marker(frame):
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError("A three-channel camera frame is required.")
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    lower_red = cv2.inRange(
+        hsv,
+        np.asarray([0, 100, 80], dtype=np.uint8),
+        np.asarray([10, 255, 255], dtype=np.uint8),
+    )
+    upper_red = cv2.inRange(
+        hsv,
+        np.asarray([170, 100, 80], dtype=np.uint8),
+        np.asarray([180, 255, 255], dtype=np.uint8),
+    )
+    mask = cv2.bitwise_or(lower_red, upper_red)
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        np.ones((3, 3), dtype=np.uint8),
+    )
+
+    contours, _ = cv2.findContours(
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    minimum_area = max(12.0, frame.shape[0] * frame.shape[1] * 0.00001)
+    candidates = [
+        contour
+        for contour in contours
+        if cv2.contourArea(contour) >= minimum_area
+    ]
+    if not candidates:
+        return None
+
+    moments = cv2.moments(max(candidates, key=cv2.contourArea))
+    if moments["m00"] == 0:
+        return None
+    return (
+        moments["m10"] / moments["m00"],
+        moments["m01"] / moments["m00"],
+    )
+
+
+def bounded_alignment_correction(target, marker, max_step=2.0):
+    return tuple(
+        max(-max_step, min(max_step, target_axis - marker_axis))
+        for target_axis, marker_axis in zip(target, marker)
+    )

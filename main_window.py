@@ -105,7 +105,7 @@ def send_command(command, connection=None):
     )
 
 
-def run_motion(command, new_x=None, new_y=None):
+def run_motion(command, new_x=None, new_y=None, on_complete=None):
     global busy, current_x, current_y
 
     if not connected or initializing or busy:
@@ -117,8 +117,9 @@ def run_motion(command, new_x=None, new_y=None):
     def worker():
         global busy, current_x, current_y
 
+        error_message = None
         try:
-            result = send_command(command)
+            send_command(command)
 
             if new_x is not None:
                 current_x = new_x
@@ -135,9 +136,10 @@ def run_motion(command, new_x=None, new_y=None):
             )
 
         except Exception as e:
+            error_message = str(e)
             root.after(
                 0,
-                lambda err=str(e): status_var.set(
+                lambda err=error_message: status_var.set(
                     "Error: " + err
                 )
             )
@@ -145,6 +147,14 @@ def run_motion(command, new_x=None, new_y=None):
         finally:
             busy = False
             root.after(0, update_controls)
+            if on_complete is not None:
+                root.after(
+                    0,
+                    lambda error=error_message: on_complete(
+                        error is None,
+                        error,
+                    ),
+                )
 
     threading.Thread(
         target=worker,
@@ -283,7 +293,7 @@ def toggle_connection():
 
 # ---------------- XY MOVEMENT ----------------
 
-def move_to(x, y):
+def move_to(x, y, on_complete=None):
     global current_x, current_y
 
     if initializing:
@@ -311,7 +321,7 @@ def move_to(x, y):
 
     command = f"G1 X{x:.2f} Y{y:.2f} F{feed:.0f}"
 
-    run_motion(command, x, y)
+    run_motion(command, x, y, on_complete)
     return True
 
 
